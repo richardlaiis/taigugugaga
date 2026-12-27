@@ -173,10 +173,12 @@ def screen_long_term(
     min_volume_shares: int = DEFAULT_MIN_VOLUME_SHARES,
     min_price: float = DEFAULT_MIN_PRICE,
     security_filter: Literal["all", "stock", "etf"] = "all",
+    revenue_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Screen full-market snapshot for Mode B (Mid/Long-Term Dividend & Value) Top N.
 
-    Uses today's snapshot valuation ONLY for today's screener (never backfilled into history).
+    Uses today's snapshot valuation & latest monthly revenue ONLY for today's screener
+    (never backfilled into historical backtests).
     """
     filtered = apply_safety_filters(
         snapshot_df,
@@ -187,14 +189,23 @@ def screen_long_term(
     if filtered.empty:
         return filtered
 
+    rev_lookup: dict[str, dict[str, Any]] = {}
+    if revenue_df is not None and not revenue_df.empty and "stock_id" in revenue_df.columns:
+        for r in revenue_df.to_dict(orient="records"):
+            rev_lookup[str(r["stock_id"]).strip()] = r
+
     records: list[dict[str, Any]] = []
     for row in filtered.to_dict(orient="records"):
         sec_type = str(row.get("security_type", "stock"))
+        sid = str(row.get("stock_id", "")).strip()
         div_yield = float(row["dividend_yield"]) if pd.notna(row.get("dividend_yield")) else np.nan
         pe = float(row["pe_ratio"]) if pd.notna(row.get("pe_ratio")) else np.nan
         pb = float(row["pb_ratio"]) if pd.notna(row.get("pb_ratio")) else np.nan
         change_pct = float(row["change_pct"]) if pd.notna(row.get("change_pct")) else 0.0
         vol = int(row["volume"]) if pd.notna(row.get("volume")) else 0
+
+        rev_info = rev_lookup.get(sid)
+        rev_yoy = float(rev_info["yoy_pct"]) if (rev_info and pd.notna(rev_info.get("yoy_pct"))) else np.nan
 
         # Skip common stocks with no valuation data at all
         if sec_type == "stock" and np.isnan(div_yield) and np.isnan(pe):
@@ -220,7 +231,7 @@ def screen_long_term(
         elif sec_type == "etf":
             # ETFs often lack TWSE BWIBBU rows; give neutral base so liquid ETFs can be diagnosed
             score += 28.0
-            reasons.append("ETF（建議點擊進入診斷頁查看 12 個月配息殖利率）")
+            reasons.append("ETF（點擊查看 12 個月配息殖利率）")
 
         # 2. P/E Valuation (max 25)
         if not np.isnan(pe):
@@ -251,7 +262,7 @@ def screen_long_term(
         elif sec_type == "etf":
             score += 8.0
 
-        # 4. Stability & Liquidity bonus (max 15)
+        # 4. Stability, Liquidity & Monthly Revenue YoY (max 15 + revenue adjustment)
         if -3.0 <= change_pct <= 2.0:
             score += 10.0
             if change_pct < -0.5:
@@ -263,19 +274,28 @@ def screen_long_term(
         if vol >= 2_000_000:
             score += 5.0
 
+        if sec_type == "stock" and not np.isnan(rev_yoy):
+            if rev_yoy >= 15.0:
+                score += 6.0
+                reasons.append(f"最新月營收 YoY +{rev_yoy:.1f}%")
+            elif rev_yoy <= -20.0:
+                score -= 15.0
+                reasons.append(f"月營收驟減 {rev_yoy:.1f}%")
+
         score = float(np.clip(score, 0.0, 100.0))
         if not reasons:
             reasons.append("符合基本流動性門檻")
 
         signal_label = "存股首選" if score >= 70 else ("價值觀察" if score >= 50 else "暫不建議")
         row_out = dict(row)
+        row_out["rev_yoy_pct"] = round(rev_yoy, 2) if not np.isnan(rev_yoy) else np.nan
         row_out["score"] = round(score, 1)
         row_out["signal_label"] = signal_label
         row_out["reasons"] = "、".join(reasons[:4])
         records.append(row_out)
 
     if not records:
-        return pd.DataFrame(columns=list(snapshot_df.columns) + ["score", "signal_label", "reasons"])
+        return pd.DataFrame(columns=list(snapshot_df.columns) + ["rev_yoy_pct", "score", "signal_label", "reasons"])
 
     res = pd.DataFrame(records)
     res = res.sort_values(["score", "dividend_yield", "volume"], ascending=[False, False, False], na_position="last")
@@ -538,9 +558,9 @@ def diagnose_short_term(
 
     reasons: list[str] = []
     if vol_ma20 < DEFAULT_MIN_VOLUME_SHARES:
-        reasons.append(f"⚠️ 20 日均量僅 {int(vol_ma20 / 1000):,} 張（低於 500 張安全門檻，零股滑價風險偏高）")
+        reasons.append(f"流動性提醒：20 日均量僅 {int(vol_ma20 / 1000):,} 張（低於 500 張安全門檻，零股滑價風險偏高）")
     if close < DEFAULT_MIN_PRICE:
-        reasons.append(f"⚠️ 股價 {close:.2f} 元低於 10 元安全下限")
+        reasons.append(f"價格提醒：股價 {close:.2f} 元低於 10 元安全下限")
 
     if not np.isnan(ma5) and not np.isnan(ma10):
         if close > ma5 > ma10:
@@ -609,11 +629,151 @@ def diagnose_short_term(
     )
 
 
+def evaluate_monthly_revenue(
+    rev_df: pd.DataFrame | None,
+    security_type: str = "stock",
+    consecutive_neg_months: int = 3,
+    single_month_drop_pct: float = -20.0,
+) -> dict[str, Any]:
+    """Evaluate monthly revenue YoY health & deterioration alerts for Mode B (`long_term`).
+
+    ETFs are automatically skipped (`applicable=False`).
+    """
+    if security_type == "etf":
+        return {
+            "applicable": False,
+            "alert": False,
+            "severity": "none",
+            "penalty": 0.0,
+            "bonus": 0.0,
+            "latest_ym": None,
+            "latest_yoy": None,
+            "latest_mom": None,
+            "latest_cum_yoy": None,
+            "neg_yoy_streak": 0,
+            "pos_yoy_streak": 0,
+            "summary": "ETF 無月營收數據（自動略過月營收檢核）",
+        }
+
+    if rev_df is None or rev_df.empty or "yoy_pct" not in rev_df.columns:
+        return {
+            "applicable": True,
+            "alert": False,
+            "severity": "none",
+            "penalty": 0.0,
+            "bonus": 0.0,
+            "latest_ym": None,
+            "latest_yoy": None,
+            "latest_mom": None,
+            "latest_cum_yoy": None,
+            "neg_yoy_streak": 0,
+            "pos_yoy_streak": 0,
+            "summary": "尚無歷史月營收資料",
+        }
+
+    ordered = rev_df.sort_values("year_month").reset_index(drop=True)
+    yoy_series = pd.to_numeric(ordered["yoy_pct"], errors="coerce")
+    valid = ordered[yoy_series.notna()].copy()
+    if valid.empty:
+        return {
+            "applicable": True,
+            "alert": False,
+            "severity": "none",
+            "penalty": 0.0,
+            "bonus": 0.0,
+            "latest_ym": str(ordered["year_month"].iloc[-1]),
+            "latest_yoy": None,
+            "latest_mom": None,
+            "latest_cum_yoy": None,
+            "neg_yoy_streak": 0,
+            "pos_yoy_streak": 0,
+            "summary": "月營收尚缺完整年增率資料",
+        }
+
+    last = valid.iloc[-1]
+    latest_ym = str(last["year_month"])
+    latest_yoy = float(last["yoy_pct"])
+    latest_mom = float(last["mom_pct"]) if pd.notna(last.get("mom_pct")) else None
+    latest_cum_yoy = float(last["cum_yoy_pct"]) if pd.notna(last.get("cum_yoy_pct")) else None
+
+    yoy_vals = pd.to_numeric(valid["yoy_pct"], errors="coerce").to_numpy()
+    neg_streak = 0
+    for v in reversed(yoy_vals):
+        if v < 0:
+            neg_streak += 1
+        else:
+            break
+
+    pos_streak = 0
+    for v in reversed(yoy_vals):
+        if v > 0:
+            pos_streak += 1
+        else:
+            break
+
+    consec_trigger = neg_streak >= consecutive_neg_months
+    steep_trigger = latest_yoy <= single_month_drop_pct
+
+    if consec_trigger or steep_trigger:
+        parts = []
+        if consec_trigger:
+            parts.append(f"連續 {neg_streak} 個月 YoY 負成長")
+        if steep_trigger:
+            parts.append(f"最新 {latest_ym} 單月 YoY 驟降 {latest_yoy:+.1f}%（低於 {single_month_drop_pct:.0f}% 警戒線）")
+        else:
+            parts.append(f"最新 {latest_ym} YoY 為 {latest_yoy:+.1f}%")
+        severity = "high" if (steep_trigger or (consec_trigger and latest_yoy <= -10.0)) else "medium"
+        penalty = 20.0 if severity == "high" else 14.0
+        return {
+            "applicable": True,
+            "alert": True,
+            "severity": severity,
+            "penalty": penalty,
+            "bonus": 0.0,
+            "latest_ym": latest_ym,
+            "latest_yoy": round(latest_yoy, 2),
+            "latest_mom": round(latest_mom, 2) if latest_mom is not None else None,
+            "latest_cum_yoy": round(latest_cum_yoy, 2) if latest_cum_yoy is not None else None,
+            "neg_yoy_streak": neg_streak,
+            "pos_yoy_streak": pos_streak,
+            "summary": "；".join(parts),
+        }
+
+    bonus = 0.0
+    if latest_yoy >= 15.0 or (pos_streak >= 3 and latest_yoy >= 5.0):
+        bonus = 6.0
+        summary = f"最新 {latest_ym} 月營收 YoY {latest_yoy:+.1f}%（連續 {pos_streak} 個月正成長，基本面穩健）"
+    elif latest_yoy >= 0:
+        bonus = 2.0
+        summary = f"最新 {latest_ym} 月營收 YoY {latest_yoy:+.1f}%（維持正成長）"
+    else:
+        summary = f"最新 {latest_ym} 月營收 YoY {latest_yoy:+.1f}%（已連減 {neg_streak} 個月，未達惡化警示門檻）"
+
+    return {
+        "applicable": True,
+        "alert": False,
+        "severity": "none",
+        "penalty": 0.0,
+        "bonus": bonus,
+        "latest_ym": latest_ym,
+        "latest_yoy": round(latest_yoy, 2),
+        "latest_mom": round(latest_mom, 2) if latest_mom is not None else None,
+        "latest_cum_yoy": round(latest_cum_yoy, 2) if latest_cum_yoy is not None else None,
+        "neg_yoy_streak": neg_streak,
+        "pos_yoy_streak": pos_streak,
+        "summary": summary,
+    }
+
+
 def diagnose_long_term(
     df_with_signals: pd.DataFrame,
     snapshot_row: dict[str, Any] | None = None,
+    revenue_df: pd.DataFrame | None = None,
+    security_type: str = "stock",
+    rev_consecutive_neg_months: int = 3,
+    rev_single_drop_pct: float = -20.0,
 ) -> DiagnosisResult:
-    """Produce explainable Mode B diagnosis card (uses today's snapshot valuation ONLY for today's card)."""
+    """Produce explainable Mode B diagnosis card (uses today's snapshot valuation & revenue ONLY for today's card)."""
     if df_with_signals.empty:
         return DiagnosisResult(
             strategy_mode="long_term",
@@ -665,7 +825,24 @@ def diagnose_long_term(
     if not np.isnan(snap_pe) and 0 < snap_pe <= 15.0:
         score = min(100.0, score + 4.0)
 
+    # Evaluate monthly revenue YoY health (non-ETF)
+    rev_eval = evaluate_monthly_revenue(
+        revenue_df,
+        security_type=security_type,
+        consecutive_neg_months=rev_consecutive_neg_months,
+        single_month_drop_pct=rev_single_drop_pct,
+    )
+    if rev_eval["alert"]:
+        score = max(0.0, score - float(rev_eval["penalty"]))
+    elif rev_eval["bonus"] > 0:
+        score = min(100.0, score + float(rev_eval["bonus"]))
+
     reasons: list[str] = []
+    if rev_eval["alert"]:
+        reasons.append(f"基本面惡化警示：{rev_eval['summary']}（已扣減長線評分 -{rev_eval['penalty']:.0f} 分，建議先查明營收衰退原因再決定是否加碼）")
+    elif rev_eval["applicable"] and rev_eval["latest_yoy"] is not None:
+        reasons.append(f"月營收動能：{rev_eval['summary']}")
+
     if not np.isnan(bias_60):
         if bias_60 <= -2.5:
             reasons.append(f"季線 (60日) 乖離 {bias_60:.2f}%，落於回檔分批加碼區")
@@ -685,28 +862,36 @@ def diagnose_long_term(
     if not np.isnan(snap_pb):
         reasons.append(f"股價淨值比 P/B = {snap_pb:.2f}")
 
-    if zone == "分批加碼區":
-        level: Literal["bullish", "neutral", "bearish"] = "bullish"
+    signal_label = zone
+    if rev_eval["alert"]:
+        signal_label = f"{zone}｜基本面惡化警示"
+        level: Literal["bullish", "neutral", "bearish"] = "bearish"
+    elif zone == "分批加碼區":
+        level = "bullish"
     elif zone == "過熱警戒區":
         level = "bearish"
     else:
         level = "neutral"
 
+    key_metrics: dict[str, Any] = {
+        "最新收盤": f"{close:.2f}",
+        "殖利率": f"{display_yield:.2f}%" if not np.isnan(display_yield) and display_yield > 0 else "N/A",
+        "本益比 P/E": f"{snap_pe:.2f}" if not np.isnan(snap_pe) else "N/A（ETF）",
+        "60日線乖離": f"{bias_60:+.2f}%" if not np.isnan(bias_60) else "N/A",
+        "120日線乖離": f"{bias_120:+.2f}%" if not np.isnan(bias_120) else "N/A",
+    }
+    if rev_eval["applicable"] and rev_eval["latest_yoy"] is not None:
+        key_metrics[f"月營收YoY ({rev_eval['latest_ym']})"] = f"{rev_eval['latest_yoy']:+.1f}%"
+    else:
+        key_metrics["年線 MA240"] = f"{ma240:.2f}" if not np.isnan(ma240) else "N/A"
+
     return DiagnosisResult(
         strategy_mode="long_term",
         strategy_label="中長線存股／價值配置",
-        signal_label=zone,
+        signal_label=signal_label,
         signal_level=level,
         score=round(score, 1),
         reasons=reasons,
-        key_metrics={
-            "最新收盤": f"{close:.2f}",
-            "殖利率": f"{display_yield:.2f}%" if not np.isnan(display_yield) and display_yield > 0 else "N/A",
-            "本益比 P/E": f"{snap_pe:.2f}" if not np.isnan(snap_pe) else "N/A（ETF/無資料）",
-            "淨值比 P/B": f"{snap_pb:.2f}" if not np.isnan(snap_pb) else "N/A",
-            "60日線乖離": f"{bias_60:+.2f}%" if not np.isnan(bias_60) else "N/A",
-            "120日線乖離": f"{bias_120:+.2f}%" if not np.isnan(bias_120) else "N/A",
-            "年線 MA240": f"{ma240:.2f}" if not np.isnan(ma240) else "N/A",
-        },
-        risk_reminder="中長線存股不套用短線緊密停損，建議以 25% 本金分批逢低布局並至少間隔 5 個交易日；若基本面／配息政策惡化再檢討調整。",
+        key_metrics=key_metrics,
+        risk_reminder="中長線存股不套用短線緊密停損，建議以 25% 本金分批逢低布局並至少間隔 5 個交易日；若觸發月營收連續衰退或配息政策惡化警示，請優先檢視基本面再決定續抱或調整。",
     )

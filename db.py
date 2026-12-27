@@ -156,6 +156,53 @@ def init_db(db_path: str | Path = DEFAULT_DB_PATH) -> None:
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (stock_id, strategy_mode)
             );
+
+            CREATE TABLE IF NOT EXISTS monthly_revenue (
+                stock_id TEXT NOT NULL,
+                year_month TEXT NOT NULL,
+                revenue REAL,
+                mom_pct REAL,
+                yoy_pct REAL,
+                cum_yoy_pct REAL,
+                source TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (stock_id, year_month)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_monthly_rev_stock_ym
+                ON monthly_revenue (stock_id, year_month);
+            CREATE INDEX IF NOT EXISTS idx_monthly_rev_ym
+                ON monthly_revenue (year_month);
+
+            CREATE TABLE IF NOT EXISTS portfolio_transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_date TEXT NOT NULL,
+                tx_type TEXT NOT NULL CHECK (tx_type IN ('BUY', 'SELL', 'DIVIDEND', 'DEPOSIT', 'WITHDRAW')),
+                stock_id TEXT NOT NULL DEFAULT '',
+                stock_name TEXT NOT NULL DEFAULT '',
+                market TEXT NOT NULL DEFAULT '',
+                security_type TEXT NOT NULL DEFAULT 'stock',
+                strategy_mode TEXT NOT NULL DEFAULT 'short_term' CHECK (strategy_mode IN ('short_term', 'long_term', 'cash')),
+                shares INTEGER NOT NULL DEFAULT 0,
+                price REAL NOT NULL DEFAULT 0.0,
+                fee INTEGER NOT NULL DEFAULT 0,
+                tax INTEGER NOT NULL DEFAULT 0,
+                amount REAL NOT NULL DEFAULT 0.0,
+                odd_lot INTEGER NOT NULL DEFAULT 1,
+                note TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ptx_date
+                ON portfolio_transactions (tx_date, id);
+            CREATE INDEX IF NOT EXISTS idx_ptx_stock_mode
+                ON portfolio_transactions (stock_id, strategy_mode);
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
 
@@ -571,3 +618,231 @@ def list_watchlist(
                 conn,
             )
     return df
+
+
+# =============================================================================
+# Monthly Revenue Persistence
+# =============================================================================
+
+
+def upsert_monthly_revenue(
+    df: pd.DataFrame,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> int:
+    """Upsert monthly revenue rows (revenue unified in TWD 元)."""
+    if df.empty:
+        return 0
+    init_db(db_path)
+    now = _now_iso()
+    records = []
+    for row in df.to_dict(orient="records"):
+        records.append(
+            (
+                str(row["stock_id"]).strip(),
+                str(row["year_month"]).strip(),
+                _to_sql_value(row.get("revenue")),
+                _to_sql_value(row.get("mom_pct")),
+                _to_sql_value(row.get("yoy_pct")),
+                _to_sql_value(row.get("cum_yoy_pct")),
+                str(row.get("source") or ""),
+                str(row.get("updated_at") or now),
+            )
+        )
+
+    sql = """
+        INSERT INTO monthly_revenue (
+            stock_id, year_month, revenue, mom_pct, yoy_pct, cum_yoy_pct, source, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(stock_id, year_month) DO UPDATE SET
+            revenue = COALESCE(excluded.revenue, monthly_revenue.revenue),
+            mom_pct = COALESCE(excluded.mom_pct, monthly_revenue.mom_pct),
+            yoy_pct = COALESCE(excluded.yoy_pct, monthly_revenue.yoy_pct),
+            cum_yoy_pct = COALESCE(excluded.cum_yoy_pct, monthly_revenue.cum_yoy_pct),
+            source = CASE WHEN excluded.source != '' THEN excluded.source ELSE monthly_revenue.source END,
+            updated_at = excluded.updated_at;
+    """
+    with get_connection(db_path) as conn:
+        conn.executemany(sql, records)
+    return len(records)
+
+
+def load_monthly_revenue(
+    stock_id: str,
+    limit_months: int = 36,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> pd.DataFrame:
+    """Load chronological monthly revenue records for a single stock."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT * FROM (
+                SELECT * FROM monthly_revenue
+                WHERE stock_id = ?
+                ORDER BY year_month DESC
+                LIMIT ?
+            ) sub
+            ORDER BY year_month ASC
+            """,
+            conn,
+            params=(stock_id.strip(), int(limit_months)),
+        )
+    return df
+
+
+def get_latest_market_revenue_map(
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> pd.DataFrame:
+    """Return latest available monthly revenue row per stock_id across the market."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        df = pd.read_sql_query(
+            """
+            SELECT m.stock_id, m.year_month, m.revenue, m.mom_pct, m.yoy_pct, m.cum_yoy_pct
+            FROM monthly_revenue m
+            INNER JOIN (
+                SELECT stock_id, MAX(year_month) AS max_ym
+                FROM monthly_revenue
+                GROUP BY stock_id
+            ) latest
+            ON m.stock_id = latest.stock_id AND m.year_month = latest.max_ym
+            """,
+            conn,
+        )
+    return df
+
+
+def get_monthly_revenue_snapshot_info(db_path: str | Path = DEFAULT_DB_PATH) -> dict[str, Any]:
+    """Return metadata about the latest market-wide monthly revenue cache."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT MAX(year_month) AS latest_ym, MAX(updated_at) AS updated_at
+            FROM monthly_revenue
+            WHERE source IN ('twse_openapi', 'tpex_openapi')
+            """
+        ).fetchone()
+        latest_ym = row["latest_ym"] if row else None
+        if not latest_ym:
+            return {"latest_ym": None, "row_count": 0, "updated_at": None}
+        cnt = conn.execute(
+            "SELECT COUNT(*) AS c FROM monthly_revenue WHERE year_month = ?",
+            (latest_ym,),
+        ).fetchone()["c"]
+    return {
+        "latest_ym": latest_ym,
+        "row_count": int(cnt or 0),
+        "updated_at": row["updated_at"],
+    }
+
+
+# =============================================================================
+# Portfolio Transactions & App Settings
+# =============================================================================
+
+
+def add_portfolio_transaction(
+    tx_date: str,
+    tx_type: str,
+    stock_id: str = "",
+    stock_name: str = "",
+    market: str = "",
+    security_type: str = "stock",
+    strategy_mode: str = "short_term",
+    shares: int = 0,
+    price: float = 0.0,
+    fee: int = 0,
+    tax: int = 0,
+    amount: float = 0.0,
+    odd_lot: bool = True,
+    note: str = "",
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> int:
+    """Insert a BUY, SELL, DIVIDEND, DEPOSIT, or WITHDRAW ledger record and return row id."""
+    if tx_type not in ("BUY", "SELL", "DIVIDEND", "DEPOSIT", "WITHDRAW"):
+        raise ValueError(f"Invalid tx_type: {tx_type}")
+    if strategy_mode not in ("short_term", "long_term", "cash"):
+        raise ValueError(f"Invalid strategy_mode: {strategy_mode}")
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO portfolio_transactions (
+                tx_date, tx_type, stock_id, stock_name, market, security_type,
+                strategy_mode, shares, price, fee, tax, amount, odd_lot, note, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(tx_date).strip(),
+                tx_type,
+                str(stock_id).strip(),
+                str(stock_name).strip(),
+                str(market).strip(),
+                str(security_type).strip() or "stock",
+                strategy_mode,
+                int(shares),
+                float(price),
+                int(fee),
+                int(tax),
+                float(amount),
+                1 if odd_lot else 0,
+                str(note).strip(),
+                _now_iso(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_portfolio_transactions(
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> pd.DataFrame:
+    """Return all portfolio transactions ordered chronologically (tx_date ASC, id ASC)."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        df = pd.read_sql_query(
+            "SELECT * FROM portfolio_transactions ORDER BY tx_date ASC, id ASC",
+            conn,
+        )
+    return df
+
+
+def delete_portfolio_transaction(
+    tx_id: int,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> int:
+    """Delete a portfolio transaction by its ID."""
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        cur = conn.execute("DELETE FROM portfolio_transactions WHERE id = ?", (int(tx_id),))
+        return cur.rowcount
+
+
+def get_app_setting(
+    key: str,
+    default: str | None = None,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> str | None:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    return str(row["value"]) if row else default
+
+
+def set_app_setting(
+    key: str,
+    value: str,
+    db_path: str | Path = DEFAULT_DB_PATH,
+) -> None:
+    init_db(db_path)
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO app_settings (key, value, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at;
+            """,
+            (key, str(value), _now_iso()),
+        )

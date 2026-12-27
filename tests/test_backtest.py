@@ -273,3 +273,60 @@ def test_long_term_staged_pyramiding_with_5day_cooldown():
     buy_indices = [date_to_idx[d] for d in buys["trade_date"]]
     for prev_i, cur_i in zip(buy_indices, buy_indices[1:]):
         assert cur_i - prev_i >= 5
+
+
+def test_long_term_overheated_hold_core_vs_partial_trim():
+    # Buy on day 0 -> day 1 open, then overheated signal (-1) on day 2
+    df = pd.DataFrame(
+        {
+            "trade_date": ["2025-06-02", "2025-06-03", "2025-06-04", "2025-06-05"],
+            "open": [100.0, 100.0, 120.0, 125.0],
+            "high": [101.0, 110.0, 122.0, 126.0],
+            "low": [99.0, 99.0, 118.0, 124.0],
+            "close": [100.0, 108.0, 120.0, 125.0],
+            "volume": [2_000_000] * 4,
+            "signal": [1, 0, -1, 0],
+        }
+    )
+    # Default overheated_sell_fraction=0.0 -> holds core shares without selling
+    res_hold = run_backtest(df, config=default_long_term_config(slippage=0.0))
+    assert res_hold.trades.empty
+    assert res_hold.metrics["open_shares"] == 500  # 25% of 200k @ 100
+
+    # Partial trim 25% -> sells 125 shares, keeps 375 core shares
+    res_trim = run_backtest(df, config=default_long_term_config(slippage=0.0, overheated_sell_fraction=0.25))
+    assert len(res_trim.trades) == 1
+    assert res_trim.trades.iloc[0]["shares"] == 125
+    assert res_trim.metrics["open_shares"] == 375
+
+
+def test_short_term_extends_winning_trade_past_max_hold_days():
+    # Winning trade rising steadily past day 5 -> should NOT be kicked out at day 5 when extend_winner_hold=True
+    n = 10
+    dates = pd.bdate_range("2025-07-01", periods=n).strftime("%Y-%m-%d")
+    prices = [100.0 + i * 2.0 for i in range(n)]
+    df = pd.DataFrame(
+        {
+            "trade_date": dates,
+            "open": prices,
+            "high": [p + 1.0 for p in prices],
+            "low": [p - 1.0 for p in prices],
+            "close": prices,
+            "volume": [2_000_000] * n,
+            "signal": [1] + [0] * (n - 1),
+        }
+    )
+    res_extend = run_backtest(
+        df,
+        config=default_short_term_config(slippage=0.0, max_hold_days=5, extend_winner_hold=True, trailing_stop_pct=0.05),
+    )
+    assert res_extend.trades.empty  # Still riding the winning trend!
+    assert res_extend.metrics["open_shares"] > 0
+    assert res_extend.metrics["avg_exposure_pct"] > 0
+
+    res_strict = run_backtest(
+        df,
+        config=default_short_term_config(slippage=0.0, max_hold_days=5, extend_winner_hold=False, trailing_stop_pct=0.05),
+    )
+    assert len(res_strict.trades) == 1
+

@@ -31,6 +31,8 @@ class BacktestConfig:
     slippage: float = 0.0015
     trailing_stop_pct: float | None = 0.05
     max_hold_days: int | None = 5
+    extend_winner_hold: bool = True
+    overheated_sell_fraction: float = 0.0
     limit_move_threshold: float = 0.095
 
 
@@ -50,6 +52,8 @@ def default_short_term_config(
         slippage=0.0015,
         trailing_stop_pct=0.05,
         max_hold_days=5,
+        extend_winner_hold=True,
+        overheated_sell_fraction=1.0,
     )
     params.update(overrides)
     return BacktestConfig(**params)
@@ -71,6 +75,8 @@ def default_long_term_config(
         slippage=0.0015,
         trailing_stop_pct=None,
         max_hold_days=None,
+        extend_winner_hold=True,
+        overheated_sell_fraction=0.0,  # Default: pause buying in overheated zone, hold core shares
     )
     params.update(overrides)
     return BacktestConfig(**params)
@@ -249,6 +255,8 @@ def run_backtest(
                 "initial_capital": cfg.initial_capital,
                 "final_equity": cfg.initial_capital,
                 "net_return_pct": 0.0,
+                "allocated_return_pct": 0.0,
+                "avg_exposure_pct": 0.0,
                 "buy_hold_return_pct": 0.0,
                 "excess_return_pct": 0.0,
                 "win_rate_pct": 0.0,
@@ -287,6 +295,7 @@ def run_backtest(
 
     pending_action: Literal["BUY", "SELL"] | None = None
     pending_reason: str = ""
+    pending_sell_fraction: float = 1.0
 
     skipped_limit_up = 0
     skipped_limit_down = 0
@@ -367,65 +376,86 @@ def run_backtest(
                 skipped_limit_down += 1
             else:
                 exec_price = o * (1.0 - cfg.slippage)
-                sell_shares = shares_held
-                trade_val = sell_shares * exec_price
-                sell_fee = calc_commission(
-                    trade_val,
-                    odd_lot=cfg.odd_lot,
-                    rate=cfg.commission_rate,
-                    discount=cfg.commission_discount,
-                    min_odd=cfg.min_commission_odd_lot,
-                    min_whole=cfg.min_commission_whole_lot,
-                )
-                tax = calc_tax(trade_val, security_type=cfg.security_type)
-                net_proceeds = trade_val - sell_fee - tax
-                cash += net_proceeds
+                frac = float(np.clip(pending_sell_fraction, 0.0, 1.0))
+                if frac >= 0.999:
+                    sell_shares = shares_held
+                else:
+                    sell_shares = max(1, int(math.floor(shares_held * frac)))
+                    if not cfg.odd_lot:
+                        sell_shares = (sell_shares // 1000) * 1000
+                    sell_shares = min(shares_held, sell_shares)
 
-                net_pnl = net_proceeds - position_cost_basis
-                net_pnl_pct = (net_pnl / position_cost_basis * 100.0) if position_cost_basis > 0 else 0.0
-                avg_entry_price = position_raw_entry_value / sell_shares if sell_shares > 0 else 0.0
+                if sell_shares > 0:
+                    ratio = sell_shares / shares_held
+                    trade_val = sell_shares * exec_price
+                    sell_fee = calc_commission(
+                        trade_val,
+                        odd_lot=cfg.odd_lot,
+                        rate=cfg.commission_rate,
+                        discount=cfg.commission_discount,
+                        min_odd=cfg.min_commission_odd_lot,
+                        min_whole=cfg.min_commission_whole_lot,
+                    )
+                    tax = calc_tax(trade_val, security_type=cfg.security_type)
+                    net_proceeds = trade_val - sell_fee - tax
+                    cash += net_proceeds
 
-                total_commission += sell_fee
-                total_tax += tax
-                total_slippage_est += sell_shares * o * cfg.slippage
+                    cost_removed = position_cost_basis * ratio
+                    raw_removed = position_raw_entry_value * ratio
+                    buy_fee_removed = int(round(position_buy_fees * ratio))
 
-                closed_trades.append(
-                    {
-                        "entry_date": entry_date,
-                        "exit_date": td,
-                        "shares": int(sell_shares),
-                        "avg_entry_price": round(avg_entry_price, 4),
-                        "exit_price": round(exec_price, 4),
-                        "buy_fee": int(position_buy_fees),
-                        "sell_fee": int(sell_fee),
-                        "tax": int(tax),
-                        "net_pnl": round(net_pnl, 2),
-                        "net_pnl_pct": round(net_pnl_pct, 2),
-                        "hold_days": int(max(1, hold_days)),
-                        "exit_reason": pending_reason,
-                    }
-                )
-                executions.append(
-                    {
-                        "trade_date": td,
-                        "action": "SELL",
-                        "price": round(exec_price, 4),
-                        "shares": int(sell_shares),
-                        "fee": int(sell_fee),
-                        "tax": int(tax),
-                        "reason": pending_reason,
-                    }
-                )
+                    net_pnl = net_proceeds - cost_removed
+                    net_pnl_pct = (net_pnl / cost_removed * 100.0) if cost_removed > 0 else 0.0
+                    avg_entry_price = raw_removed / sell_shares if sell_shares > 0 else 0.0
 
-                shares_held = 0
-                position_cost_basis = 0.0
-                position_buy_fees = 0
-                position_raw_entry_value = 0.0
-                entry_date = None
-                hold_days = 0
-                highest_close = 0.0
+                    total_commission += sell_fee
+                    total_tax += tax
+                    total_slippage_est += sell_shares * o * cfg.slippage
+
+                    closed_trades.append(
+                        {
+                            "entry_date": entry_date,
+                            "exit_date": td,
+                            "shares": int(sell_shares),
+                            "avg_entry_price": round(avg_entry_price, 4),
+                            "exit_price": round(exec_price, 4),
+                            "buy_fee": int(buy_fee_removed),
+                            "sell_fee": int(sell_fee),
+                            "tax": int(tax),
+                            "net_pnl": round(net_pnl, 2),
+                            "net_pnl_pct": round(net_pnl_pct, 2),
+                            "hold_days": int(max(1, hold_days)),
+                            "exit_reason": pending_reason,
+                        }
+                    )
+                    executions.append(
+                        {
+                            "trade_date": td,
+                            "action": "SELL",
+                            "price": round(exec_price, 4),
+                            "shares": int(sell_shares),
+                            "fee": int(sell_fee),
+                            "tax": int(tax),
+                            "reason": pending_reason,
+                        }
+                    )
+
+                    shares_held -= sell_shares
+                    position_cost_basis = max(0.0, position_cost_basis - cost_removed)
+                    position_raw_entry_value = max(0.0, position_raw_entry_value - raw_removed)
+                    position_buy_fees = max(0, position_buy_fees - buy_fee_removed)
+                    if shares_held <= 0:
+                        shares_held = 0
+                        position_cost_basis = 0.0
+                        position_buy_fees = 0
+                        position_raw_entry_value = 0.0
+                        entry_date = None
+                        hold_days = 0
+                        highest_close = 0.0
+
                 pending_action = None
                 pending_reason = ""
+                pending_sell_fraction = 1.0
 
         # Step 2: Mark to market at day i close (dividends NOT added to cash; prices are adjusted)
         mark_price = c if not np.isnan(c) and c > 0 else (o if not np.isnan(o) else 0.0)
@@ -451,6 +481,7 @@ def run_backtest(
             hold_days += 1
             if not np.isnan(c) and c > highest_close:
                 highest_close = c
+            avg_cost_now = position_cost_basis / shares_held if shares_held > 0 else 0.0
 
             # If a SELL is already queued due to limit-down lock, keep it queued
             if pending_action != "SELL":
@@ -461,15 +492,31 @@ def run_backtest(
                     and c <= highest_close * (1.0 - cfg.trailing_stop_pct)
                 ):
                     pending_action = "SELL"
+                    pending_sell_fraction = 1.0
                     pending_reason = f"移動停損 (-{cfg.trailing_stop_pct * 100:.0f}%)"
-                elif cfg.max_hold_days is not None and hold_days >= cfg.max_hold_days:
+                elif (
+                    cfg.max_hold_days is not None
+                    and hold_days >= cfg.max_hold_days
+                    and (not cfg.extend_winner_hold or np.isnan(c) or c <= avg_cost_now)
+                ):
                     pending_action = "SELL"
-                    pending_reason = f"持有滿 {cfg.max_hold_days} 日出場"
+                    pending_sell_fraction = 1.0
+                    pending_reason = f"持有滿 {cfg.max_hold_days} 日未獲利出場"
                 elif sig == -1:
-                    pending_action = "SELL"
-                    pending_reason = (
-                        "過熱警戒賣出" if cfg.strategy_mode == "long_term" else "短線動能轉弱出場"
-                    )
+                    if cfg.strategy_mode == "long_term":
+                        if cfg.overheated_sell_fraction > 0:
+                            pending_action = "SELL"
+                            pending_sell_fraction = cfg.overheated_sell_fraction
+                            pending_reason = (
+                                "過熱警戒清倉"
+                                if cfg.overheated_sell_fraction >= 0.999
+                                else f"過熱警戒調節 ({int(round(cfg.overheated_sell_fraction * 100))}%)"
+                            )
+                        # If overheated_sell_fraction == 0: pause buying, keep holding core shares
+                    else:
+                        pending_action = "SELL"
+                        pending_sell_fraction = 1.0
+                        pending_reason = "短線動能轉弱出場"
                 elif cfg.allow_pyramiding and sig == 1:
                     cooldown_ok = (
                         last_buy_idx is None
@@ -520,7 +567,15 @@ def run_backtest(
 
     final_equity = float(equity_df["equity"].iloc[-1]) if not equity_df.empty else cfg.initial_capital
     bh_final = float(equity_df["buy_hold_equity"].iloc[-1]) if not equity_df.empty else cfg.initial_capital
-    net_return_pct = (final_equity - cfg.initial_capital) / cfg.initial_capital * 100.0
+    net_profit = final_equity - cfg.initial_capital
+    net_return_pct = (net_profit / cfg.initial_capital) * 100.0
+    allocated_cap = max(1.0, cfg.initial_capital * cfg.max_position_pct)
+    allocated_return_pct = (net_profit / allocated_cap) * 100.0
+    avg_exposure_pct = (
+        float((equity_df["position_value"] / equity_df["equity"].replace(0, np.nan)).fillna(0.0).mean() * 100.0)
+        if not equity_df.empty
+        else 0.0
+    )
     bh_return_pct = (bh_final - cfg.initial_capital) / cfg.initial_capital * 100.0
 
     trade_count = len(trades_df)
@@ -537,6 +592,8 @@ def run_backtest(
         "initial_capital": round(cfg.initial_capital, 2),
         "final_equity": round(final_equity, 2),
         "net_return_pct": round(net_return_pct, 2),
+        "allocated_return_pct": round(allocated_return_pct, 2),
+        "avg_exposure_pct": round(avg_exposure_pct, 1),
         "buy_hold_return_pct": round(bh_return_pct, 2),
         "excess_return_pct": round(net_return_pct - bh_return_pct, 2),
         "win_rate_pct": round(win_rate_pct, 2),

@@ -17,13 +17,17 @@ import yfinance as yf
 
 from db import (
     DEFAULT_DB_PATH,
+    get_latest_market_revenue_map,
     get_latest_snapshot_info,
+    get_monthly_revenue_snapshot_info,
     get_stock_history_meta,
     get_stock_snapshot_row,
     load_market_snapshot,
+    load_monthly_revenue,
     load_stock_history,
     sync_snapshot_to_history,
     upsert_market_snapshot,
+    upsert_monthly_revenue,
     upsert_stock_enrichment,
     upsert_stock_ohlcv,
 )
@@ -38,6 +42,9 @@ TWSE_T86_URL = "https://www.twse.com.tw/rwd/zh/fund/T86"
 TPEX_DAILY_QUOTES_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_daily_close_quotes"
 TPEX_PERATIO_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
 TPEX_3INSTI_URL = "https://www.tpex.org.tw/openapi/v1/tpex_3insti_daily_trading"
+
+TWSE_MONTHLY_REV_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
+TPEX_MONTHLY_REV_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
 
 FINMIND_API_URL = "https://api.finmindtrade.com/api/v4/data"
 
@@ -545,7 +552,7 @@ def _fetch_finmind_dataset(
         "start_date": start_date,
         "end_date": end_date,
     }
-    payload = _get_json_with_retry(session, FINMIND_API_URL, params=params, headers=headers, timeout=15.0, max_retries=2)
+    payload = _get_json_with_retry(session, FINMIND_API_URL, params=params, headers=headers, timeout=8.0, max_retries=1)
     if not isinstance(payload, dict) or payload.get("status") != 200:
         msg = payload.get("msg") if isinstance(payload, dict) else "invalid response"
         raise RuntimeError(f"FinMind {dataset} 回傳異常：{msg}")
@@ -699,5 +706,237 @@ def fetch_stock_history(
         "min_date": hist_df["trade_date"].iloc[0] if not hist_df.empty else None,
         "max_date": hist_df["trade_date"].iloc[-1] if not hist_df.empty else None,
         "has_finmind_token": bool(finmind_token),
+        "warnings": warnings,
+    }
+
+
+# =============================================================================
+# Monthly Revenue Pipeline (Stage 1 Official Bulk + Stage 2 FinMind History)
+# =============================================================================
+
+
+def parse_roc_year_month(value: Any) -> str | None:
+    """Convert ROC year-month ('11511', '115/11') or ISO ('2026-11') into 'YYYY-MM'."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}", s):
+        return s
+    m = re.fullmatch(r"(\d{2,3})[/-](\d{1,2})", s)
+    if m:
+        return f"{int(m.group(1)) + 1911:04d}-{int(m.group(2)):02d}"
+    m = re.fullmatch(r"(\d{2,3})(\d{2})", s)
+    if m:
+        return f"{int(m.group(1)) + 1911:04d}-{int(m.group(2)):02d}"
+    return None
+
+
+def parse_official_monthly_revenue(
+    payload: list[dict[str, Any]],
+    source: str,
+) -> pd.DataFrame:
+    """Parse TWSE t187ap05_L or TPEx mopsfin_t187ap05_O (revenue in 千元 -> unified to TWD 元)."""
+    rows: list[dict[str, Any]] = []
+    for item in payload:
+        code = str(item.get("公司代號", "")).strip()
+        if classify_security(code) != "stock":
+            continue
+        ym = parse_roc_year_month(item.get("資料年月"))
+        if not ym:
+            continue
+        rev_k = parse_float(item.get("營業收入-當月營收"))
+        rev_twd = (rev_k * 1000.0) if rev_k is not None else None
+        rows.append(
+            {
+                "stock_id": code,
+                "year_month": ym,
+                "revenue": rev_twd,  # unified TWD 元
+                "mom_pct": parse_float(item.get("營業收入-上月比較增減(%)")),
+                "yoy_pct": parse_float(item.get("營業收入-去年同月增減(%)")),
+                "cum_yoy_pct": parse_float(item.get("累計營業收入-前期比較增減(%)")),
+                "source": source,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def parse_finmind_monthly_revenue(stock_id: str, rows: list[dict[str, Any]]) -> pd.DataFrame:
+    """Parse FinMind TaiwanStockMonthRevenue (already in TWD 元) and compute exact MoM/YoY/CumYoY."""
+    if not rows:
+        return pd.DataFrame(columns=["stock_id", "year_month", "revenue", "mom_pct", "yoy_pct", "cum_yoy_pct", "source"])
+
+    raw = pd.DataFrame(rows)
+    if raw.empty or "revenue_year" not in raw.columns or "revenue_month" not in raw.columns:
+        return pd.DataFrame(columns=["stock_id", "year_month", "revenue", "mom_pct", "yoy_pct", "cum_yoy_pct", "source"])
+
+    raw["revenue_year"] = pd.to_numeric(raw["revenue_year"], errors="coerce")
+    raw["revenue_month"] = pd.to_numeric(raw["revenue_month"], errors="coerce")
+    raw["revenue"] = pd.to_numeric(raw["revenue"], errors="coerce")
+    raw = raw.dropna(subset=["revenue_year", "revenue_month", "revenue"])
+    if raw.empty:
+        return pd.DataFrame(columns=["stock_id", "year_month", "revenue", "mom_pct", "yoy_pct", "cum_yoy_pct", "source"])
+
+    raw["revenue_year"] = raw["revenue_year"].astype(int)
+    raw["revenue_month"] = raw["revenue_month"].astype(int)
+    raw["year_month"] = raw.apply(lambda r: f"{int(r['revenue_year']):04d}-{int(r['revenue_month']):02d}", axis=1)
+    raw = raw.drop_duplicates(subset=["year_month"], keep="last").sort_values("year_month").reset_index(drop=True)
+
+    # Build lookup by (year, month) for exact MoM, YoY, and YTD cumulative YoY
+    rev_map: dict[tuple[int, int], float] = {
+        (int(r["revenue_year"]), int(r["revenue_month"])): float(r["revenue"])
+        for r in raw.to_dict(orient="records")
+    }
+
+    out_rows: list[dict[str, Any]] = []
+    for r in raw.to_dict(orient="records"):
+        y = int(r["revenue_year"])
+        m = int(r["revenue_month"])
+        rev = float(r["revenue"])
+
+        prev_y, prev_m = (y - 1, 12) if m == 1 else (y, m - 1)
+        prev_rev = rev_map.get((prev_y, prev_m))
+        mom_pct = ((rev - prev_rev) / prev_rev * 100.0) if (prev_rev is not None and prev_rev > 0) else None
+
+        last_yr_rev = rev_map.get((y - 1, m))
+        yoy_pct = ((rev - last_yr_rev) / last_yr_rev * 100.0) if (last_yr_rev is not None and last_yr_rev > 0) else None
+
+        # Cumulative YTD YoY if all months 1..m exist for both y and y-1
+        cur_ytd = [rev_map.get((y, mm)) for mm in range(1, m + 1)]
+        prev_ytd = [rev_map.get((y - 1, mm)) for mm in range(1, m + 1)]
+        if all(v is not None for v in cur_ytd) and all(v is not None for v in prev_ytd):
+            sum_cur = sum(float(v) for v in cur_ytd if v is not None)
+            sum_prev = sum(float(v) for v in prev_ytd if v is not None)
+            cum_yoy_pct = ((sum_cur - sum_prev) / sum_prev * 100.0) if sum_prev > 0 else None
+        else:
+            cum_yoy_pct = None
+
+        out_rows.append(
+            {
+                "stock_id": stock_id.strip(),
+                "year_month": r["year_month"],
+                "revenue": rev,
+                "mom_pct": round(mom_pct, 2) if mom_pct is not None else None,
+                "yoy_pct": round(yoy_pct, 2) if yoy_pct is not None else None,
+                "cum_yoy_pct": round(cum_yoy_pct, 2) if cum_yoy_pct is not None else None,
+                "source": "finmind",
+            }
+        )
+    return pd.DataFrame(out_rows)
+
+
+def fetch_market_monthly_revenue_snapshot(
+    db_path: str | Path = DEFAULT_DB_PATH,
+    force_refresh: bool = False,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Stage 1: Fetch latest market-wide monthly revenue (TWSE + TPEx in 2 requests), cache-first."""
+    info = get_monthly_revenue_snapshot_info(db_path=db_path)
+    today = date.today()
+    if not force_refresh and info.get("latest_ym") and info.get("updated_at"):
+        try:
+            upd_dt = datetime.fromisoformat(str(info["updated_at"])).date()
+            if (today - upd_dt).days <= 3 and info["row_count"] >= 500:
+                df = get_latest_market_revenue_map(db_path=db_path)
+                return df, {
+                    "from_cache": True,
+                    "latest_ym": info["latest_ym"],
+                    "row_count": len(df),
+                    "warnings": [],
+                }
+        except ValueError:
+            pass
+
+    session = _build_session()
+    warnings: list[str] = []
+    frames: list[pd.DataFrame] = []
+
+    for url, source_label in (
+        (TWSE_MONTHLY_REV_URL, "twse_openapi"),
+        (TPEX_MONTHLY_REV_URL, "tpex_openapi"),
+    ):
+        try:
+            raw = _get_json_with_retry(session, url)
+            parsed = parse_official_monthly_revenue(raw, source=source_label)
+            if not parsed.empty:
+                frames.append(parsed)
+        except Exception as exc:
+            warnings.append(f"{source_label} 月營收抓取失敗：{exc}")
+        time.sleep(0.35)
+
+    if frames:
+        combined = pd.concat(frames, ignore_index=True)
+        upsert_monthly_revenue(combined, db_path=db_path)
+
+    df = get_latest_market_revenue_map(db_path=db_path)
+    new_info = get_monthly_revenue_snapshot_info(db_path=db_path)
+    return df, {
+        "from_cache": False if frames else True,
+        "latest_ym": new_info.get("latest_ym"),
+        "row_count": len(df),
+        "warnings": warnings,
+    }
+
+
+def fetch_stock_monthly_revenue(
+    stock_id: str,
+    db_path: str | Path = DEFAULT_DB_PATH,
+    years: int = 3,
+    force_refresh: bool = False,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """Stage 2: Fetch individual stock monthly revenue history (skips ETFs, cache-first)."""
+    sid = stock_id.strip()
+    if classify_security(sid) == "etf":
+        return pd.DataFrame(columns=["stock_id", "year_month", "revenue", "mom_pct", "yoy_pct", "cum_yoy_pct"]), {
+            "from_cache": True,
+            "skipped_etf": True,
+            "row_count": 0,
+            "warnings": [],
+        }
+
+    cached = load_monthly_revenue(sid, limit_months=years * 12, db_path=db_path)
+    today = date.today()
+    # Check if cache already has >= 18 months AND was updated within 7 days (or already has latest month)
+    if not force_refresh and len(cached) >= 18:
+        latest_upd = str(cached["updated_at"].max() or "")[:10]
+        try:
+            if latest_upd and (today - date.fromisoformat(latest_upd)).days <= 7:
+                return cached, {
+                    "from_cache": True,
+                    "skipped_etf": False,
+                    "row_count": len(cached),
+                    "warnings": [],
+                }
+        except ValueError:
+            pass
+
+    warnings: list[str] = []
+    finmind_token = os.getenv("FINMIND_TOKEN", "").strip()
+    # Fetch years + 1 extra year so earliest returned months also have exact YoY
+    start_year = today.year - (years + 1)
+    start_date = f"{start_year:04d}-01-01"
+    end_date = today.isoformat()
+
+    try:
+        session = _build_session()
+        rows = _fetch_finmind_dataset(
+            session,
+            "TaiwanStockMonthRevenue",
+            sid,
+            start_date=start_date,
+            end_date=end_date,
+            token=finmind_token,
+        )
+        parsed = parse_finmind_monthly_revenue(sid, rows)
+        if not parsed.empty:
+            upsert_monthly_revenue(parsed, db_path=db_path)
+    except Exception as exc:
+        warnings.append(f"FinMind 歷史月營收補抓略過：{exc}")
+
+    df = load_monthly_revenue(sid, limit_months=years * 12, db_path=db_path)
+    return df, {
+        "from_cache": False,
+        "skipped_etf": False,
+        "row_count": len(df),
         "warnings": warnings,
     }
